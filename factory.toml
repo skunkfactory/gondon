@@ -1,0 +1,15 @@
+# How the skunkfactory software factory treats this repo (skunkfactory fork of cappuch/gondon).
+idea = "gondon"
+stage = "build"
+test = "./scripts/test"
+
+[merge]
+mode = "auto"
+
+[protect]
+paths = ["factory.toml"]
+
+[risk]
+# Gondon runs every swarm, so changes to how it is built, sandboxed or exposed get a human look.
+paths = [".github/workflows/", "src/sandbox_win.rs", "src/gate.rs", "Cargo.toml"]
+patterns = ["rm -rf /"]
