@@ -1,5 +1,6 @@
 // Gondon configuration: providers, model roles, limits, tool policy, memory. Loaded from TOML.
 
+use crate::tools::Roles;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,10 @@ pub struct Config {
     pub limits: Limits,
     pub tools: ToolsCfg,
     pub memory: MemoryCfg,
+    /// MCP stdio servers exposed to agents as `<name>__<tool>`. Empty = no MCP tools at all.
+    pub mcp: Vec<McpServerCfg>,
+    /// Cap on simultaneous per-agent MCP sessions of one server (a per-`[[mcp]]` override exists).
+    pub mcp_max_sessions: usize,
 }
 
 impl Default for Config {
@@ -28,6 +33,8 @@ impl Default for Config {
             limits: Limits::default(),
             tools: ToolsCfg::default(),
             memory: MemoryCfg::default(),
+            mcp: vec![],
+            mcp_max_sessions: 16,
         }
     }
 }
@@ -241,6 +248,115 @@ impl Default for MemoryCfg {
     }
 }
 
+/// One MCP stdio server (e.g. Playwright). Its tools are registered as `<name>__<tool>`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct McpServerCfg {
+    /// Tool prefix: tools are registered as `<name>__<tool>`.
+    pub name: String,
+    /// Executable to spawn (`npx`, `uvx`, an absolute path...).
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Extra environment variables for the child process.
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// Give each agent its own server process/browser instead of sharing one across agents.
+    pub per_agent: bool,
+    /// Who may call these tools: "any" | "subagent" | "orchestrator".
+    #[serde(default = "default_roles")]
+    pub roles: Vec<String>,
+    /// Cap on simultaneous sessions (processes) of this server. 0 = inherit `mcp_max_sessions`.
+    pub max_sessions: usize,
+    /// Idle sessions are reaped after this many seconds. 0 = never.
+    pub idle_timeout_s: u64,
+    /// Timeout for one `tools/call`. The tool's own timeout is this plus a small grace.
+    pub call_timeout_s: u64,
+    /// Timeout for spawn + `initialize` + `tools/list` at startup.
+    pub start_timeout_s: u64,
+    /// Register only these tools (from `tools/list`). None = all.
+    pub include: Option<Vec<String>>,
+}
+
+fn default_roles() -> Vec<String> {
+    vec!["any".to_string()]
+}
+
+impl Default for McpServerCfg {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            command: String::new(),
+            args: vec![],
+            env: HashMap::new(),
+            per_agent: true,
+            roles: default_roles(),
+            max_sessions: 0,
+            idle_timeout_s: 600,
+            call_timeout_s: 120,
+            start_timeout_s: 20,
+            include: None,
+        }
+    }
+}
+
+impl McpServerCfg {
+    /// Effective session cap: `max_sessions`, else the global `mcp_max_sessions`.
+    pub fn session_cap(&self, global: usize) -> usize {
+        if self.max_sessions == 0 {
+            global.max(1)
+        } else {
+            self.max_sessions
+        }
+    }
+
+    /// Tool visibility from `roles`; unknown strings warn and are ignored (falling back to "any").
+    pub fn role(&self) -> Roles {
+        let mut out = Roles::Any;
+        for r in &self.roles {
+            match r.trim().to_ascii_lowercase().as_str() {
+                "any" | "" => {
+                    out = Roles::Any;
+                    break;
+                }
+                "orchestrator" => out = Roles::Orchestrator,
+                "subagent" => {
+                    if out != Roles::Orchestrator {
+                        out = Roles::Subagent;
+                    }
+                }
+                other => tracing::warn!(
+                    server = %self.name,
+                    role = other,
+                    "unknown mcp role; falling back to \"any\""
+                ),
+            }
+        }
+        out
+    }
+
+    /// The runtime form handed to `SessionManager` (global session cap applied per server).
+    pub fn to_runtime(&self) -> crate::mcp::McpServer {
+        self.to_runtime_capped(16)
+    }
+
+    /// The runtime form with `max_sessions` resolved against the global cap.
+    pub fn to_runtime_capped(&self, global: usize) -> crate::mcp::McpServer {
+        crate::mcp::McpServer {
+            name: self.name.clone(),
+            command: self.command.clone(),
+            args: self.args.clone(),
+            env: self.env.clone(),
+            roles: self.role(),
+            call_timeout_s: self.call_timeout_s,
+            start_timeout_s: self.start_timeout_s,
+            idle_timeout_s: self.idle_timeout_s,
+            per_agent: self.per_agent,
+            max_sessions: self.session_cap(global),
+        }
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)?;
@@ -251,4 +367,119 @@ impl Config {
 /// Split "provider/model" (model may itself contain slashes).
 pub fn split_model_ref(r: &str) -> (&str, &str) {
     r.split_once('/').unwrap_or((r, ""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_mcp_section_means_no_servers() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.mcp.is_empty());
+        assert_eq!(cfg.mcp_max_sessions, 16);
+        assert!(Config::default().mcp.is_empty());
+    }
+
+    #[test]
+    fn mcp_example_block_parses_with_defaults() {
+        let cfg: Config = toml::from_str(
+            r#"
+mcp_max_sessions = 4
+
+[[mcp]]
+name = "browser"
+command = "npx"
+args = ["-y", "@playwright/mcp@0.0.88", "--headless"]
+roles = ["subagent"]
+include = ["browser_navigate", "browser_snapshot"]
+
+[[mcp]]
+name = "fs"
+command = "uvx"
+args = ["mcp-server-filesystem"]
+env = { ROOT = "/workspace" }
+per_agent = false
+max_sessions = 3
+idle_timeout_s = 60
+call_timeout_s = 30
+start_timeout_s = 5
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.mcp_max_sessions, 4);
+        assert_eq!(cfg.mcp.len(), 2);
+        let b = &cfg.mcp[0];
+        assert_eq!(b.name, "browser");
+        assert_eq!(b.command, "npx");
+        assert_eq!(b.args.len(), 3);
+        assert_eq!(b.roles, vec!["subagent".to_string()]);
+        assert_eq!(b.include.as_ref().map(Vec::len), Some(2));
+        // defaults
+        assert!(b.per_agent);
+        assert_eq!(b.max_sessions, 0); // 0 = inherit mcp_max_sessions
+        assert_eq!(b.session_cap(16), 16);
+        assert_eq!(cfg.mcp[1].session_cap(16), 3);
+        assert_eq!(b.idle_timeout_s, 600);
+        assert_eq!(b.call_timeout_s, 120);
+        assert_eq!(b.start_timeout_s, 20);
+        assert!(b.env.is_empty());
+        let f = &cfg.mcp[1];
+        assert_eq!(f.env.get("ROOT").map(String::as_str), Some("/workspace"));
+        assert!(!f.per_agent);
+        assert_eq!(f.max_sessions, 3);
+        assert_eq!(f.idle_timeout_s, 60);
+        assert_eq!(f.call_timeout_s, 30);
+        assert_eq!(f.start_timeout_s, 5);
+        assert!(f.include.is_none());
+        // omitted `roles` = ["any"]
+        assert_eq!(f.roles, vec!["any".to_string()]);
+        assert!(matches!(f.role(), Roles::Any));
+        assert!(matches!(b.role(), Roles::Subagent));
+    }
+
+    #[test]
+    fn mcp_roles_map_and_unknown_falls_back_to_any() {
+        let mk = |roles: &[&str]| McpServerCfg {
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(matches!(mk(&["any"]).role(), Roles::Any));
+        assert!(matches!(mk(&["orchestrator"]).role(), Roles::Orchestrator));
+        assert!(matches!(mk(&["subagent"]).role(), Roles::Subagent));
+        assert!(matches!(
+            mk(&["SubAgents", "orchestrator"]).role(),
+            Roles::Orchestrator
+        ));
+        assert!(matches!(mk(&["bogus"]).role(), Roles::Any));
+        assert!(matches!(mk(&[]).role(), Roles::Any));
+    }
+
+    #[test]
+    fn mcp_to_runtime_carries_everything() {
+        let c = McpServerCfg {
+            name: "browser".into(),
+            command: "npx".into(),
+            args: vec!["-y".into()],
+            env: HashMap::from([("A".to_string(), "1".to_string())]),
+            roles: vec!["subagent".into()],
+            call_timeout_s: 7,
+            start_timeout_s: 8,
+            idle_timeout_s: 9,
+            include: Some(vec!["x".into()]),
+            ..Default::default()
+        };
+        let s = c.to_runtime_capped(32);
+        assert_eq!(s.name, "browser");
+        assert_eq!(s.command, "npx");
+        assert_eq!(s.args, vec!["-y".to_string()]);
+        assert_eq!(s.env.get("A").map(String::as_str), Some("1"));
+        assert!(matches!(s.roles, Roles::Subagent));
+        assert!(s.per_agent);
+        assert_eq!(s.max_sessions, 32);
+        assert_eq!(
+            (s.call_timeout_s, s.start_timeout_s, s.idle_timeout_s),
+            (7, 8, 9)
+        );
+    }
 }

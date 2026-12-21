@@ -215,6 +215,70 @@ Plain HTML, CSS, and vanilla JS (`web/`), embedded with `include_str!`. There is
 
 Live updates come over one WebSocket. Token deltas are sent only for the agent you have open.
 
+## MCP servers and the browser
+
+Gondon has an [MCP](https://modelcontextprotocol.io) *client*: it can launch local MCP servers as child processes and expose every tool they announce to agents as ordinary Gondon tools. That is how agents get a **real browser** (Playwright) instead of only `fetch_url`.
+
+**It is off by default.** With no `[[mcp]]` block in the config, no process is spawned, no tools are added, and nothing changes: `web_search` and `fetch_url` remain the only way to reach the web.
+
+```toml
+[[mcp]]
+name = "browser"                       # tool prefix: browser__browser_navigate, ...
+command = "npx"
+args = ["-y", "@playwright/mcp", "--headless", "--isolated", "--browser", "chromium",
+        "--no-sandbox", "--image-responses", "omit", "--output-dir", "/tmp/playwright-mcp"]
+per_agent = true                       # each agent gets its own browser process/session
+```
+
+Every key:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | — (required) | Server name, used as the tool prefix (`browser__…`). Must be unique |
+| `command` | — (required) | Executable to spawn (`npx`, `node`, `/usr/local/bin/some-mcp-server`) |
+| `args` | `[]` | Arguments passed to `command` |
+| `per_agent` | `true` | `true`: every agent gets its own child process (own browser, own cookies, sessions capped by `max_sessions`). `false`: one process per server, shared by all agents and serialised behind a mutex. Use `false` for stateless servers |
+| `roles` | `["any"]` | Which roles see the tools: `any`, `orchestrator`, `subagent` |
+| `max_sessions` | `0` (inherit `mcp_max_sessions`, itself `16`) | Cap on concurrent agent sessions of this server. Beyond it a call fails with `browser busy: N sessions in use, retry later` instead of overloading the machine |
+| `idle_timeout_s` | `600` | A session idle this long is reaped and its child killed; the next call respawns it. `0` = never reap |
+| `call_timeout_s` | `120` | Per tool call. The tool's own Gondon timeout is `call_timeout_s + 5`, so the MCP error, not a generic timeout, reaches the model |
+| `start_timeout_s` | `20` | Spawn + `initialize` handshake + `tools/list` |
+| `include` | unset (all) | Explicit allow-list of tool names from `tools/list` to expose, e.g. `["browser_navigate", "browser_snapshot", "browser_click"]` |
+| `env` | `{}` | Extra environment variables for the child, merged over the inherited environment |
+
+One top-level key sets the default cap for all servers: `mcp_max_sessions = 16` (a per-server `max_sessions` overrides it).
+
+### Tool naming and schemas
+
+Tools are registered as `<server>__<tool>`, so the Playwright server's tools appear as `browser__browser_navigate`, `browser__browser_snapshot`, `browser__browser_click`, `browser__browser_type`, `browser__browser_wait_for`, `browser__browser_close`, …
+
+Their JSON schemas are **not** hard-coded: they are taken verbatim from the server's `tools/list` response at startup and handed to the model unchanged. That means a different server (or a newer Playwright version with renamed fields, e.g. `target` instead of `ref`) just works — the model always sees the arguments the server actually accepts. Adding a server adds tools to the registry dynamically; the tool framework itself is untouched.
+
+### Agent workflow
+
+```
+browser__browser_navigate  { "url": "https://example.com" }
+browser__browser_snapshot  {}                       → accessibility YAML: - button "Go" [ref=e3]
+browser__browser_click     { "element": "Go", "target": "e3" }
+browser__browser_snapshot  {}                       → the page after the click
+```
+
+Rules that make this work reliably:
+
+- **Snapshot after every navigation or click.** `browser_navigate` returns the URL and a pointer to a snapshot file; the tree itself comes from `browser_snapshot`. Element refs (`[ref=eN]`) belong to the *latest* snapshot only — after the DOM changes the old refs are stale, so always re-snapshot before the next click.
+- **Refs are not selectors.** Pass the ref from the snapshot in the tool's ref field (Playwright MCP calls it `target`), together with a human description of the element (`element`).
+- **No screenshots in the reasoning loop.** Gondon's models are text-only, so image content is replaced by `[image omitted: model is text-only]`. The accessibility snapshot is the observation channel; pass `--image-responses omit` to avoid paying for screenshots at all.
+- **Sessions live as long as the agent.** With `per_agent = true` each agent gets one browser that is reused across its tool calls and its turns, so it can navigate, park, and come back to the same tabs. It is closed when the agent completes, fails or is terminated (and by the idle timeout); `browser__browser_close` closes it explicitly. Browsers are heavy — do not hoard them.
+
+Prompt guidance describing exactly this is appended to orchestrator and subagent system prompts only when at least one `[[mcp]]` server is configured.
+
+### Troubleshooting
+
+- **`browser__*` tools are missing.** The server failed to start; Gondon logs `mcp server unavailable; continuing without it` and boots normally without its tools. Run the `command`/`args` by hand (`npx -y @playwright/mcp --version`) to see the error. An MCP server can never prevent startup, and it never blocks other tools.
+- **Chromium is not installed.** Playwright launches browsers from `PLAYWRIGHT_BROWSERS_PATH` (default `~/.cache/ms-playwright` on Linux, `~/Library/Caches/ms-playwright` on macOS). If your browsers live elsewhere (e.g. a container image with `/ms-playwright`), set it — globally or per server via `env = { PLAYWRIGHT_BROWSERS_PATH = "/ms-playwright" }`. Install with `npx playwright install chromium`.
+- **`No usable sandbox!` in containers.** Pass `--no-sandbox` (already in the example) when running as root or without user namespaces.
+- **`browser busy: N sessions in use`.** Raise `max_sessions`, or give fewer agents browser access via `roles`.
+
 ## Benchmarks
 
 `gondon bench` drives the **real** runtime with the scripted provider: a deterministic in-process stand-in for a model that calls the real tools, messaging, memory, and persistence paths. It measures framework overhead, not LLM quality.
@@ -257,7 +321,8 @@ src/
   irc.rs         mail, kinds, channels
   memory/        knowledge pool, flat vector index + FTS5, embedders (Model2Vec, hashed)
   model/         provider trait, router (concurrency, retries, failover, cost), openai, anthropic, scripted, SSE
-  tools/         tool trait and registry; agent, memory, fs, shell, web tools
+  tools/         tool trait and registry; agent, memory, fs, shell, web, mcp tools
+  mcp.rs         MCP client: child processes, JSON-RPC 2.0 framing, per-agent sessions, content conversion
   store.rs       SQLite schema, batched writer
   api.rs         REST + WebSocket, process stats
   prompts.rs     orchestrator/subagent system prompts
@@ -286,6 +351,9 @@ web/             GUI (index.html, app.js, style.css)
 cargo test --release   # unit + runtime integration tests
 cargo clippy --release --all-targets -- -D warnings
 ./target/release/gondon bench --agents 100
+
+# end-to-end MCP: real Playwright + Chromium (needs npx and an installed Chromium; slow)
+cargo test -- --ignored playwright --nocapture
 ```
 
 The integration tests in `src/tests.rs` drive the real runtime (scheduler, mailboxes, goals, tools, SQLite) with a scriptable fake model. They cover:
@@ -299,5 +367,7 @@ The integration tests in `src/tests.rs` drive the real runtime (scheduler, mailb
 - shell cwd and timeout kill, including process-group escapes;
 - file-tool confinement;
 - memory dedup, supersede and search.
+
+The `#[ignore]`d tests in `src/mcp_e2e.rs` drive a real Playwright MCP server end to end: navigate a `data:` URL, snapshot, click a button by `[ref=eN]`, snapshot again to confirm the click landed, and render a real public page. They are excluded from the default run because they need `npx`, Chromium, and the network.
 
 Unit tests cover scheduler fairness and priority, context trimming, workspace path confinement, SSRF ranges, DDG parsing, HTML extraction, and goal cycle checks.

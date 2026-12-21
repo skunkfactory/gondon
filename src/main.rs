@@ -9,6 +9,11 @@ mod events;
 mod gate;
 mod goals;
 mod irc;
+mod mcp;
+#[cfg(test)]
+mod mcp_e2e;
+#[cfg(test)]
+mod mcp_tests;
 mod memory;
 mod model;
 mod prompts;

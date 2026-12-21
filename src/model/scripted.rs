@@ -1,7 +1,9 @@
 // Deterministic in-process "model" that drives agents through the real tool/messaging/memory paths.
 // Used by `gondon bench` and tests to measure framework overhead without LLM cost. Not an LLM.
 
-use super::{ChatRequest, ChatResponse, Delta, DeltaSink, Message, ModelError, Provider, ToolCall, Usage};
+use super::{
+    ChatRequest, ChatResponse, Delta, DeltaSink, Message, ModelError, Provider, ToolCall, Usage,
+};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::time::Duration;

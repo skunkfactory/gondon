@@ -2,6 +2,7 @@
 
 mod agents;
 pub(crate) mod fs;
+pub(crate) mod mcp;
 mod memory;
 mod shell;
 mod web;

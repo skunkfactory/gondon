@@ -1,0 +1,86 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running unittests src/main.rs (target/debug/build/gondon/733b24ca1d79e773/out/gondon-733b24ca1d79e773)
+
+running 68 tests
+test config::tests::no_mcp_section_means_no_servers ... ok
+test config::tests::mcp_roles_map_and_unknown_falls_back_to_any ... ok
+test config::tests::mcp_to_runtime_carries_everything ... ok
+test mcp::tests::content_parses_blocks ... ok
+test goals::tests::rejects_cycles_and_ancestor_deps ... ok
+test config::tests::mcp_example_block_parses_with_defaults ... ok
+test mcp::tests::convert_empty_and_error ... ok
+test mcp::tests::convert_clips_with_note ... ok
+test mcp::tests::convert_text_image_resource ... ok
+test mcp::tests::frame_bad_json ... ok
+test mcp::tests::roles_filter ... ok
+test mcp::tests::frame_round_trip ... ok
+test mcp::tests::request_vs_notification ... ok
+test mcp::tests::frame_rejects_non_object ... ok
+test mcp::tests::split_response_ok_and_error ... ok
+test mcp_e2e::playwright_navigate_snapshot_click_snapshot ... ignored, needs npx + Chromium (~15s); run with: cargo test -- --ignored playwright
+test mcp_e2e::playwright_renders_a_real_public_site ... ignored, needs npx + Chromium + network (~15s); run with: cargo test -- --ignored playwright
+test mcp::tests::split_server_request_and_missing_id ... ok
+test mcp::tests::transport_errors_are_detected ... ok
+test mcp::tests::tail_lines_keeps_last ... ok
+test mcp_e2e::playwright_tests_are_ignored_and_named_for_the_filter ... ok
+test mcp_tests::every_mcp_key_parses ... ok
+test gate::tests::pin_unlocks_proxy_and_brute_force_locks_out ... ok
+test mcp_tests::a_server_that_fails_its_handshake_is_skipped ... ok
+test mcp_tests::a_server_that_cannot_start_does_not_break_boot ... ok
+test mcp_tests::each_agent_gets_its_own_server_process ... ok
+test mcp_tests::no_mcp_block_means_no_servers_and_the_feature_is_off ... ok
+test mcp_tests::readme_mcp_example_parses ... ok
+test mcp_tests::max_sessions_one_reports_busy_and_retry_later ... ok
+test mcp_tests::mcp_content_is_converted_and_clipped_at_output_chars ... ok
+test mcp_tests::a_dead_server_is_respawned_on_the_next_call ... ok
+test prompts::tests::guidance_is_empty_for_no_servers ... ok
+test mcp_tests::mcp_tools_register_under_the_server_prefix_with_verbatim_schemas ... ok
+test model::tests::concurrency_resizes_live_without_cutting_inflight ... ok
+test scheduler::tests::busy_hierarchy_cannot_starve_another ... ok
+test scheduler::tests::high_priority_hierarchy_gets_proportionally_more_turns ... ok
+test scheduler::tests::priority_then_fifo_within_hierarchy ... ok
+test prompts::tests::no_mcp_no_browser_guidance ... ok
+test tests::context_trimming_keeps_head_and_never_orphans_tool_results ... ok
+test mcp_tests::mcp_tools_need_the_network_permission ... ok
+test mcp_tests::session_closes_when_the_agent_completes ... ok
+test mcp_tests::session_closes_when_the_agent_is_terminated ... ok
+test tests::empty_response_is_nudged_not_treated_as_answer ... ok
+test tests::exhausted_retries_fail_and_notify_parent ... ok
+test tests::file_tools_round_trip_and_refuse_escapes ... ok
+test tests::failed_dependency_fails_dependent ... ok
+test tests::mailbox_is_bounded_but_never_drops_steering ... ok
+test tests::memory_dedups_supersedes_and_finds ... ok
+test tests::orchestrator_model_error_is_reported_and_recoverable ... ok
+test tests::recovery_reruns_only_idempotent_tools ... ok
+test tests::retryable_failure_restarts_goal_with_fresh_history ... ok
+test tests::dependency_blocks_then_hands_over_result ... ok
+test tests::spawn_limits_are_enforced ... ok
+test tests::parent_wakes_once_when_all_children_report ... ok
+test mcp_tests::a_server_that_hangs_while_starting_is_skipped ... ok
+test tools::fs::tests::resolve_blocks_escapes ... ok
+test tools::mcp::tests::include_filter_selects_tools ... ok
+test tools::mcp::tests::no_include_means_every_tool_and_specs_are_verbatim ... ok
+test tools::web::tests::ddg_results_unwrapped ... ok
+test tools::web::tests::extract_drops_chrome_keeps_main ... ok
+test tools::web::tests::ssrf_ranges_blocked ... ok
+test mcp_tests::a_hanging_call_times_out ... ok
+test prompts::tests::mcp_configured_appends_browser_guidance ... ok
+test tests::shell_runs_in_workspace_and_timeout_kills ... ok
+test tests::wait_timer_wakes_with_subtree_report ... ok
+test tests::graceful_restart_restores_unread_mail_and_wait_timers ... ok
+test tests::early_wake_voids_pending_timer ... ok
+test tests::timeout_kills_descendants_that_left_the_process_group ... ok
+
+test result: ok. 66 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 3.17s
+
+EXITCODE=0
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running unittests src/main.rs (target/debug/build/gondon/733b24ca1d79e773/out/gondon-733b24ca1d79e773)
+
+running 2 tests
+test mcp_e2e::playwright_renders_a_real_public_site ... ok
+test mcp_e2e::playwright_navigate_snapshot_click_snapshot ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 66 filtered out; finished in 2.89s
+
+E2E_EXITCODE=0

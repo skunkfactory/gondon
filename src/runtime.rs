@@ -38,6 +38,8 @@ pub struct Runtime {
     pub models: ModelRouter,
     pub memory: Arc<Memory>,
     pub tools: ToolRegistry,
+    /// Per-agent MCP client processes. Empty (no servers) when `cfg.mcp` is empty.
+    pub mcp: Arc<crate::mcp::SessionManager>,
     pub store: Arc<Store>,
     pub events: Arc<EventBus>,
     pub approvals: DashMap<u64, Approval>,
@@ -73,6 +75,61 @@ pub struct SpawnSpec {
 const RESULT_MAIL_CHARS: usize = 600;
 const CONDENSE_RESULTS_OVER: usize = 20;
 
+/// Starts every configured MCP server (concurrently, each spawn+handshake+`tools/list` bounded by its
+/// `start_timeout_s`) and registers the tools they announce. Any failure only warns: an MCP server can
+/// never keep Gondon from booting.
+async fn mcp_startup(
+    cfg: &Config,
+    ws: &std::path::Path,
+    tools: &mut ToolRegistry,
+) -> Arc<crate::mcp::SessionManager> {
+    let probes = cfg.mcp.iter().map(|srv| async move {
+        let budget = Duration::from_secs(srv.start_timeout_s.max(1));
+        let fut = async {
+            let mut client = crate::mcp::McpClient::spawn(Arc::new(srv.to_runtime()), ws).await?;
+            client.handshake().await?;
+            let infos = client.list_tools(budget, &CancellationToken::new()).await?;
+            client.shutdown().await;
+            Ok::<_, String>(infos)
+        };
+        (tokio::time::timeout(budget, fut).await, srv)
+    });
+    let results = futures::future::join_all(probes).await;
+    // Only servers that actually started make it into the manager; the rest contribute no tools.
+    let mut ready: Vec<(
+        Arc<crate::mcp::McpServer>,
+        Vec<crate::mcp::McpToolInfo>,
+        Option<Vec<String>>,
+    )> = Vec::with_capacity(cfg.mcp.len());
+    for (res, srv) in results {
+        let infos = match res {
+            Ok(Ok(i)) => i,
+            Ok(Err(e)) => {
+                tracing::warn!(server = %srv.name, %e, "mcp server unavailable; continuing without it");
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    server = %srv.name,
+                    timeout_s = srv.start_timeout_s.max(1),
+                    "mcp server unavailable; continuing without it"
+                );
+                continue;
+            }
+        };
+        ready.push((Arc::new(srv.to_runtime()), infos, srv.include.clone()));
+    }
+    let servers: Vec<Arc<crate::mcp::McpServer>> =
+        ready.iter().map(|(s, _, _)| s.clone()).collect();
+    let sm = crate::mcp::SessionManager::new(servers, cfg.mcp_max_sessions.max(1));
+    sm.set_workspace(ws);
+    for (server, infos, include) in ready {
+        let n = crate::tools::mcp::n_tools(tools, &server, infos, include.as_ref(), &sm);
+        tracing::info!(server = %server.name, tools = n, "mcp server ready");
+    }
+    sm
+}
+
 impl Runtime {
     pub async fn open(
         cfg: Config,
@@ -92,6 +149,10 @@ impl Runtime {
             cfg.memory.dedup_threshold,
         )?;
         let models = ModelRouter::new(&cfg, scripted)?;
+        // MCP servers are started before the Arc is shared (tool registration needs `&mut`); a server
+        // that fails to start is skipped with a warning — it must never keep Gondon from booting.
+        let mut tools = ToolRegistry::builtin();
+        let mcp = mcp_startup(&cfg, &workspace, &mut tools).await;
         let rt = Arc::new(Self {
             limits: RwLock::new(cfg.limits.clone()),
             sched: Scheduler::new(cfg.limits.max_active),
@@ -100,7 +161,8 @@ impl Runtime {
             channels: Channels::new(),
             models,
             memory,
-            tools: ToolRegistry::builtin(),
+            tools,
+            mcp,
             store,
             events,
             approvals: DashMap::new(),
@@ -124,6 +186,9 @@ impl Runtime {
     pub fn start(self: &Arc<Self>) {
         let rt = self.clone();
         tokio::spawn(self.sched.clone().run(move |id| rt.clone().step(id)));
+        if self.mcp.has_servers() {
+            self.mcp.clone().spawn_reaper();
+        }
         let rt = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -1310,6 +1375,7 @@ impl Runtime {
             st.last_active_at = now_ms();
         }
         a.mailbox.lock().clear();
+        self.mcp.close(a.id);
         self.persist(a);
         self.emit_agent(a);
         self.cancel_descendants(a, "parent completed");
@@ -1392,6 +1458,7 @@ impl Runtime {
             st.history = None;
         }
         a.mailbox.lock().clear();
+        self.mcp.close(a.id);
         self.persist(a);
         self.emit_agent(a);
         tracing::warn!(agent = a.id, %err, "agent failed");
@@ -1486,6 +1553,8 @@ impl Runtime {
             st.history = None;
         }
         a.cancel.lock().cancel();
+        // Closes per-agent MCP children (browser processes); covers terminate()/cancel_descendants().
+        self.mcp.close(a.id);
         a.mailbox.lock().clear();
         self.persist(a);
         self.emit_agent(a);

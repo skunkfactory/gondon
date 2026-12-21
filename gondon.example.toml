@@ -85,3 +85,27 @@ hash_dim = 384                          # built-in hashed embedder when model_di
 dedup_threshold = 0.97
 retention_days = 0                      # 0 = keep; verified entries are never purged
 max_entries = 200000
+
+# MCP servers (Model Context Protocol). OFF by default: with no [[mcp]] block below, no external
+# process is started and agents only have web_search / fetch_url for the web.
+# Uncomment to give agents a real Chromium they can navigate, snapshot, click and type into.
+# Their tools appear as "<name>__<tool>", e.g. browser__browser_navigate, browser__browser_snapshot,
+# browser__browser_click. Schemas come from the server's tools/list, never from Gondon.
+# Requires node/npx and an installed Chromium (`npx playwright install chromium`); if the server
+# cannot start, Gondon logs a warning and boots without its tools.
+#
+# mcp_max_sessions = 16        # default session cap for every server (per-server max_sessions overrides)
+#
+# [[mcp]]
+# name = "browser"              # required, unique; tool prefix (browser__browser_navigate, ...)
+# command = "npx"               # required: executable to spawn
+# args = ["-y", "@playwright/mcp", "--headless", "--isolated", "--browser", "chromium",
+#         "--no-sandbox", "--image-responses", "omit", "--output-dir", "/tmp/playwright-mcp"]
+# per_agent = true              # true (default): one browser process per agent; false: one shared, serialised process
+# roles = ["any"]               # any | orchestrator | subagent
+# max_sessions = 0              # concurrent agent sessions of this server; 0 = inherit mcp_max_sessions (below, default 16)
+# idle_timeout_s = 600          # reap a session (kill the child) after this idle time; 0 = never
+# call_timeout_s = 120          # per MCP tool call (the tool's own Gondon timeout is this + 5s)
+# start_timeout_s = 20          # spawn + initialize handshake + tools/list
+# include = ["browser_navigate", "browser_snapshot", "browser_click"]   # omit = every tool from tools/list
+# env = { PLAYWRIGHT_BROWSERS_PATH = "/ms-playwright" }   # extra child env; only needed if browsers are not in the default cache

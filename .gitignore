@@ -1,2 +1,6 @@
 target/
 gondon-data/
+.cargo/
+.npm/
+.cache/
+.config/

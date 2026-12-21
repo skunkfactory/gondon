@@ -244,7 +244,9 @@ async fn files_list(State(rt): S) -> R {
         let mut stack = vec![root.clone()];
         let mut truncated = false;
         while let Some(dir) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
             for e in rd.flatten() {
                 if out.len() >= FILES_MAX_ENTRIES {
                     truncated = true;
@@ -255,7 +257,9 @@ async fn files_list(State(rt): S) -> R {
                     continue;
                 }
                 let p = e.path();
-                let Ok(rel) = p.strip_prefix(&root) else { continue };
+                let Ok(rel) = p.strip_prefix(&root) else {
+                    continue;
+                };
                 let rel = rel
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy())
@@ -301,7 +305,11 @@ async fn files_read(State(rt): S, Q(q): Q<FileQ>) -> R {
             .read_to_end(&mut buf)
             .map_err(ise)?;
         let binary = buf.iter().take(8192).any(|&b| b == 0);
-        let text = if binary { String::new() } else { String::from_utf8_lossy(&buf).into_owned() };
+        let text = if binary {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&buf).into_owned()
+        };
         Ok(json!({
             "path": rel, "size": md.len(), "mtime": mtime_ms(&md),
             "binary": binary, "truncated": md.len() > FILES_MAX_READ, "text": text,
