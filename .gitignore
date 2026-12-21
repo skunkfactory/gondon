@@ -4,3 +4,6 @@ gondon-data/
 .npm/
 .cache/
 .config/
+# NSS cert db created by a headless browser run (Playwright/Chromium)
+.local/
+*.log
