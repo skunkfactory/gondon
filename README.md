@@ -169,7 +169,7 @@ Tools are exposed according to permission bits. Children can only narrow their p
 | `memory_publish`, `memory_search`, `memory_get`, `memory_review` | Shared knowledge |
 | `shell` | Runs in the workspace with a scrubbed env and a timeout; on timeout or cancel the whole process tree is killed, including descendants that moved to their own process group (`timeout`, `setsid`). Output is capped. **Sandboxed** on macOS (`sandbox-exec`: writes only to the workspace and tmp, network off unless `shell_network`), on Linux (`bwrap` if installed), and on Windows (job object + low-integrity token; see Platforms) |
 | `read_file`, `write_file`, `list_dir`, `delete_file` | Confined to the workspace; symlinks and `..` escapes are rejected |
-| `web_search` | DuckDuckGo HTML endpoint. Gives titles, unwrapped URLs, and snippets. Globally rate-limited |
+| `web_search` | Tries **Exa**, then **Tavily** (keyless), then **DuckDuckGo** and returns the first provider with results. Returns `{query, provider, results:[{title, url, snippet}]}`, snippets clipped to ~500 chars. A provider that refuses (429/403) is skipped for a cooldown (its `Retry-After`, else 10 min for 429 / 60 min for 403) instead of being retried; successful results are cached 1 h (max 500 entries) so repeated searches do not burn the free allowance. 3 searches at a time across all agents. If every provider fails the error names each one and points at `fetch_url` |
 | `fetch_url` | Readable-text extraction (main/article, drops nav/scripts) plus links. SSRF guard: private, loopback, link-local and CGNAT addresses are blocked, DNS is pinned to the vetted address, every redirect is re-checked, and size is capped |
 | `interrupt_agent`, `terminate_agent` | Supervisors only, and only within the caller's subtree |
 | `set_priority`, `update_goal` | Orchestrator only |
@@ -279,6 +279,29 @@ Prompt guidance describing exactly this is appended to orchestrator and subagent
 - **`No usable sandbox!` in containers.** Pass `--no-sandbox` (already in the example) when running as root or without user namespaces.
 - **`browser busy: N sessions in use`.** Raise `max_sessions`, or give fewer agents browser access via `roles`.
 
+### Search providers and the Exa spend cap
+
+`web_search` needs no API key. It asks Exa's free public MCP endpoint first, then Tavily's keyless
+mode, then the DuckDuckGo HTML endpoint, and returns the first provider that produces results.
+
+Set **`EXA_API_KEY`** to use the paid Exa REST API instead of the public one (better results, and it
+meters spending):
+
+| Env | Default | Meaning |
+|---|---|---|
+| `EXA_API_KEY` | unset | When set and non-empty, Exa is called via `POST https://api.exa.ai/search` (`type: "lite"`, `contents.highlights`, at most 10 results) instead of the free MCP endpoint |
+| `EXA_DAILY_USD` | `1.00` | Hard daily spend cap in USD (UTC day). Invalid or negative values fall back to the default; **`0` disables the paid API** |
+
+Spending is tracked in `<data_dir>/exa_spend.json` (`{"day":"YYYY-MM-DD","usd":x,"searches":n}`,
+written atomically next to `gondon.db`, **not** in the workspace) so a restart does not reset the
+day. The cost of a search is reserved *before* the request and corrected from the `costDollars.total`
+Exa reports afterwards, so three concurrent searches cannot overshoot the cap. When the cap is
+reached, Exa is skipped with `exa daily limit reached ($x of $y)` and the search falls through to
+Tavily. HTTP 401 (`exa rejected the API key`) or 402 (out of credit) puts Exa on a one-hour cooldown.
+
+The key is never written to logs, tool output, prompts or Debug output, and the agent `shell` tool
+runs with a cleared environment, so it cannot read `EXA_API_KEY` either.
+
 ## Benchmarks
 
 `gondon bench` drives the **real** runtime with the scripted provider: a deterministic in-process stand-in for a model that calls the real tools, messaging, memory, and persistence paths. It measures framework overhead, not LLM quality.
@@ -370,4 +393,4 @@ The integration tests in `src/tests.rs` drive the real runtime (scheduler, mailb
 
 The `#[ignore]`d tests in `src/mcp_e2e.rs` drive a real Playwright MCP server end to end: navigate a `data:` URL, snapshot, click a button by `[ref=eN]`, snapshot again to confirm the click landed, and render a real public page. They are excluded from the default run because they need `npx`, Chromium, and the network.
 
-Unit tests cover scheduler fairness and priority, context trimming, workspace path confinement, SSRF ranges, DDG parsing, HTML extraction, and goal cycle checks.
+Unit tests cover scheduler fairness and priority, context trimming, workspace path confinement, SSRF ranges, search provider parsers (Exa SSE/plain JSON, Tavily, DDG) and their fallback/cooldown/cache behaviour against a local mock server, HTML extraction, and goal cycle checks. The live search provider test is `#[ignore]`d: `cargo test -- --ignored web_search`.

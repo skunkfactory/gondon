@@ -314,3 +314,69 @@ async fn shell(c: ToolCtx, a: Value) -> ToolOut {
         finish: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The agent shell must never inherit provider credentials: `scrub_env` clears the environment
+    /// and re-adds only an allow-list, so `EXA_API_KEY` (and anything like it) cannot reach a command.
+    #[test]
+    fn shell_env_drops_secrets() {
+        let mut c = Command::new("true");
+        scrub_env(&mut c, Path::new("/tmp"), Path::new("/tmp"), 7);
+        let envs: Vec<(String, String)> = c
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert!(!envs.is_empty(), "the allow-list is applied explicitly");
+        for secret in ["EXA_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+            assert!(
+                !envs.iter().any(|(k, _)| k == secret),
+                "{secret} leaked into the agent shell env: {envs:?}"
+            );
+        }
+        // The allow-list is exactly what the shell needs, plus its identity marker.
+        for keep in ["PATH", "HOME", "GONDON_AGENT"] {
+            assert!(
+                envs.iter().any(|(k, _)| k == keep),
+                "{keep} missing from the shell env"
+            );
+        }
+        assert!(
+            envs.iter().all(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "PATH"
+                        | "PATHEXT"
+                        | "SystemRoot"
+                        | "SystemDrive"
+                        | "WINDIR"
+                        | "ComSpec"
+                        | "NUMBER_OF_PROCESSORS"
+                        | "PROCESSOR_ARCHITECTURE"
+                        | "ProgramFiles"
+                        | "ProgramFiles(x86)"
+                        | "ProgramData"
+                        | "CommonProgramFiles"
+                        | "HOME"
+                        | "USERPROFILE"
+                        | "TERM"
+                        | "GONDON_AGENT"
+                        | "TMPDIR"
+                        | "LANG"
+                        | "TEMP"
+                        | "TMP"
+                )
+            }),
+            "unexpected variable in the shell env: {envs:?}"
+        );
+    }
+}
