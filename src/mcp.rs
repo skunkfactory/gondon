@@ -378,6 +378,24 @@ pub struct McpClient {
     stderr: Option<JoinHandle<String>>,
 }
 
+/// SIGKILLs the process group led by `pid` (the client's child, spawned with `process_group(0)`), so
+/// a browser's helper processes die with it.
+///
+/// This uses `libc::kill` directly and deliberately avoids shelling out to `kill`: procps < 4.0.5
+/// parses a negative pid such as `kill -KILL -12345` as `-1` when the digits begin with `1`, i.e.
+/// it sends SIGKILL to **every process in the container**. The `pid > 1` guard keeps that class of
+/// mistake impossible even if a bogus pid arrives here.
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    // Safe: `kill` is async-signal-safe and takes no pointers; a negative pid addresses the group.
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+}
+
 impl Drop for McpClient {
     fn drop(&mut self) {
         // kill_on_drop kills the child; abort helpers so nothing outlives the client.
@@ -655,11 +673,7 @@ impl McpClient {
         // A still-handshaking child may not answer a shutdown frame; kill it (and its group) outright.
         #[cfg(unix)]
         if let Some(pid) = self.child.id() {
-            // Negative pid = the child's process group (it was spawned with `process_group(0)`).
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &format!("-{pid}")])
-                .stderr(Stdio::null())
-                .status();
+            kill_group(pid);
         }
         let _ = self.child.start_kill();
     }
@@ -1411,5 +1425,155 @@ mod tests {
             "mcp server `x` exited during tools/call"
         ));
         assert!(!is_transport_error("mcp `x` tools/call failed: boom"));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // kill_group: the process-group kill behind `McpClient::kill_now`. Regression for the procps
+    // bug where an external `kill -KILL -<pid>` starting with `1` becomes `-1`, i.e. SIGKILL to
+    // every process in the container. `libc::kill` has no such parsing step.
+    // -----------------------------------------------------------------------------------------
+
+    #[cfg(unix)]
+    fn alive(pid: u32) -> bool {
+        // A zombie counts as gone: check /proc state where available, else `kill -0`.
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next());
+            return !matches!(state, Some("Z") | None);
+        }
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn wait_gone(pid: u32, ms: u64) -> bool {
+        let t = std::time::Instant::now();
+        while t.elapsed() < Duration::from_millis(ms) {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        !alive(pid)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_group_kills_the_group_but_not_bystanders() {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command as StdCommand, Stdio as StdStdio};
+        // The "child" leads its own process group and starts a grandchild in the same group. It
+        // prints both pids so the test can verify each one.
+        let mut child = StdCommand::new("sh")
+            .arg("-c")
+            .arg("sh -c 'sleep 120' & echo $!; echo READY; wait")
+            .stdin(StdStdio::null())
+            .stdout(StdStdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("spawn the group leader");
+        let pid = child.id();
+        assert!(pid > 1, "the test needs a real pid, got {pid}");
+        // Read the grandchild pid.
+        let out = {
+            use std::io::{BufRead, BufReader};
+            let mut r = BufReader::new(child.stdout.take().expect("stdout"));
+            let mut line = String::new();
+            r.read_line(&mut line).expect("grandchild pid");
+            line
+        };
+        let grandchild: u32 = out.trim().parse().expect("numeric grandchild pid");
+        // A bystander in a DIFFERENT process group: it must survive.
+        let mut bystander = StdCommand::new("sleep")
+            .arg("120")
+            .stdin(StdStdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn the bystander");
+        let bystander_pid = bystander.id();
+        assert_ne!(pid, bystander_pid);
+        assert!(alive(pid), "leader alive before the kill");
+        assert!(alive(grandchild), "grandchild alive before the kill");
+        assert!(alive(bystander_pid), "bystander alive before the kill");
+
+        kill_group(pid);
+
+        assert!(
+            wait_gone(pid, 3000),
+            "the group leader ({pid}) must be dead"
+        );
+        assert!(
+            wait_gone(grandchild, 3000),
+            "the grandchild ({grandchild}) must die with its group"
+        );
+        // The whole point of the bug: nothing outside the group is touched.
+        assert!(
+            alive(bystander_pid),
+            "a process in another group must survive"
+        );
+
+        // Clean up what we own (never a negative pid from a shell).
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_group_refuses_pid_zero_and_one() {
+        // Both would address "the caller's group" / "every process": the helper must never do that.
+        // If it did, this test process would not survive to report it.
+        kill_group(0);
+        kill_group(1);
+        // Getting here at all is the assertion; also prove we are still able to spawn and kill.
+        let mut c = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("still alive");
+        assert!(alive(std::process::id()), "the test process survived");
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_source_file_shells_out_to_kill_with_a_negative_pid() {
+        // Guards the whole crate, not just this module: procps < 4.0.5 misreads `kill -KILL -12345`
+        // (leading `1` becomes `-1`) and SIGKILLs every process in the container.
+        fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        assert!(!files.is_empty(), "no sources found under {src:?}");
+        for f in files {
+            let text = std::fs::read_to_string(&f).expect("read source");
+            for (i, line) in text.lines().enumerate() {
+                let negative_pid_arg =
+                    line.contains("format!(\"-{") || line.contains("format!(\"-{}");
+                let external_kill = line.contains("\"kill\"") || line.contains("\"-KILL\"");
+                let uses_libc = line.contains("libc::kill");
+                if (negative_pid_arg && !uses_libc)
+                    || (external_kill && !uses_libc && line.contains('-'))
+                {
+                    panic!(
+                        "{}:{} builds an external kill with a negative pid (use libc::kill): {line}",
+                        f.display(),
+                        i + 1
+                    );
+                }
+            }
+        }
     }
 }
