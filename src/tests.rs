@@ -826,6 +826,55 @@ async fn windows_sandbox_confines_writes_to_workspace() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+async fn shell_returns_when_a_background_program_keeps_its_output_open() {
+    // A server left running with inherited stdout/stderr must not hold the agent until it exits.
+    let cmd = "echo early; echo oops >&2; sleep 25 & echo $! > bg.pid";
+    let seen = Arc::new(Mutex::new(vec![]));
+    let s2 = seen.clone();
+    let fake = Fake::workers(0, move |c| {
+        *s2.lock() = tool_texts(c.msgs);
+        match c.n {
+            0 => tools(vec![("shell", json!({"command": cmd}))]),
+            1 => tools(vec![("shell", json!({"command": "echo plain"}))]),
+            _ => complete("done"),
+        }
+    });
+    let rt = start(config(&test_dir("background")), fake).await;
+    let a = rt.spawn(&orch(&rt), vec![spec("background")]).unwrap();
+    let id = a[0]["agent_id"].as_u64().unwrap() as AgentId;
+    let t = Instant::now();
+    until(&rt, "completes", || status(&rt, id) == Status::Completed).await;
+    let took = t.elapsed();
+    let pid: i32 = std::fs::read_to_string(rt.workspace.join("bg.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    if alive {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(
+        took < Duration::from_secs(15),
+        "the command waited {took:?} for a background program"
+    );
+    assert!(alive, "the background program itself is left running");
+    let outs = seen.lock().clone();
+    let bg: Value = serde_json::from_str(&outs[0].1).unwrap();
+    assert_eq!(bg["exit_code"], 0, "{bg}");
+    assert_eq!(bg["stdout"], "early\n", "output so far is kept: {bg}");
+    assert_eq!(bg["stderr"], "oops\n", "{bg}");
+    assert!(
+        bg["note"].as_str().unwrap_or("").contains("background"),
+        "the agent is told why output may be incomplete: {bg}"
+    );
+    let plain: Value = serde_json::from_str(&outs[1].1).unwrap();
+    assert_eq!(plain["stdout"], "plain\n");
+    assert!(plain.get("note").is_none(), "no note normally: {plain}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 async fn timeout_kills_descendants_that_left_the_process_group() {
     // perl moves itself into a new process group (as `timeout`/`setsid` do), records its pid, then hangs.
     let cmd =

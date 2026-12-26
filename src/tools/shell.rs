@@ -2,9 +2,11 @@
 
 use super::{FnTool, ToolCtx, ToolOut, tool};
 use crate::agent::perm;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -25,20 +27,41 @@ pub fn tools() -> Vec<FnTool> {
 
 const CAP: usize = 64 * 1024;
 
-async fn read_capped<R: AsyncRead + Unpin>(mut r: R) -> (Vec<u8>, usize) {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    let mut total = 0;
-    while let Ok(n) = r.read(&mut buf).await {
-        if n == 0 {
-            break;
+/// How long to wait for the last output once the command itself has ended.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// Collects a stream in its own task, so what has arrived can be returned while something still holds
+/// the stream open. The task keeps draining to EOF: a background program must not be killed by SIGPIPE.
+struct Capture {
+    buf: Arc<Mutex<(Vec<u8>, usize)>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn capture<R: AsyncRead + Unpin + Send + 'static>(mut r: R) -> Capture {
+    let buf = Arc::new(Mutex::new((Vec::new(), 0)));
+    let shared = buf.clone();
+    let task = tokio::spawn(async move {
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = r.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            let mut b = shared.lock();
+            b.1 += n;
+            let room = CAP.saturating_sub(b.0.len());
+            b.0.extend_from_slice(&chunk[..n.min(room)]);
         }
-        total += n;
-        if out.len() < CAP {
-            out.extend_from_slice(&buf[..n.min(CAP - out.len())]);
-        }
+    });
+    Capture { buf, task }
+}
+
+impl Capture {
+    /// The first `CAP` bytes, the total size, and whether the stream was still open at `deadline`.
+    async fn finish(self, deadline: tokio::time::Instant) -> (Vec<u8>, usize, bool) {
+        let open = tokio::time::timeout_at(deadline, self.task).await.is_err();
+        let b = self.buf.lock();
+        (b.0.clone(), b.1, open)
     }
-    (out, total)
 }
 
 /// Builds the command and names the sandbox applied ("sandbox-exec", "bwrap", "job+low-integrity" or "none")
@@ -275,8 +298,8 @@ async fn shell(c: ToolCtx, a: Value) -> ToolOut {
     };
     let pid = child.id();
     c.rt.set_activity(&c.agent, format!("shell: {}", crate::util::clip(cmd, 80)));
-    let out = tokio::spawn(read_capped(child.stdout.take().expect("piped")));
-    let err = tokio::spawn(read_capped(child.stderr.take().expect("piped")));
+    let out = capture(child.stdout.take().expect("piped"));
+    let err = capture(child.stderr.take().expect("piped"));
     let status = tokio::select! {
         s = child.wait() => s.ok(),
         _ = tokio::time::sleep(timeout) => None,
@@ -288,8 +311,10 @@ async fn shell(c: ToolCtx, a: Value) -> ToolOut {
         }
         let _ = child.wait().await;
     }
-    let (so, so_n) = out.await.unwrap_or_default();
-    let (se, se_n) = err.await.unwrap_or_default();
+    // A program left running in the background can hold these pipes open for hours; never wait for it.
+    let deadline = tokio::time::Instant::now() + DRAIN;
+    let (so, so_n, so_open) = out.finish(deadline).await;
+    let (se, se_n, se_open) = err.finish(deadline).await;
     let fmt = |b: Vec<u8>, n: usize| {
         let mut s = String::from_utf8_lossy(&b).into_owned();
         if n > b.len() {
@@ -297,7 +322,7 @@ async fn shell(c: ToolCtx, a: Value) -> ToolOut {
         }
         s
     };
-    let v = json!({
+    let mut v = json!({
         "exit_code": status.and_then(|s| s.code()),
         "killed": status.is_none(),
         "reason": if status.is_none() { if c.cancel.is_cancelled() { "cancelled" } else { "timeout" } } else { "" },
@@ -307,6 +332,11 @@ async fn shell(c: ToolCtx, a: Value) -> ToolOut {
         "shell": shell_name,
         "sandbox": sandbox,
     });
+    if so_open || se_open {
+        v["note"] = json!(
+            "A background program started by this command is still running and holds its output open, so later output is not shown. Redirect it (`cmd > log 2>&1 &`), read the log, and stop it when you are done."
+        );
+    }
     let failed = status.is_none_or(|s| !s.success());
     ToolOut {
         text: v.to_string(),
